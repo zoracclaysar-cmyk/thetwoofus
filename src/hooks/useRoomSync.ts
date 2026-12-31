@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_TARGET_LABEL,
+  DEFAULT_TIMEZONE,
   estimateClockOffset,
+  formatTimezoneCity,
+  getMidnight2027Timestamp,
   pickBestClockOffset,
   sanitizeDisplayName,
 } from '../shared/countdown';
@@ -61,12 +65,30 @@ interface UseRoomSyncOptions {
   onToastCheer: (toast: ToastCheerEvent) => void;
 }
 
+function createInitialLocalRoom(roomId: string): RoomState {
+  const now = Date.now();
+  return {
+    roomId,
+    title: 'Together into 2027',
+    targetTimestamp: getMidnight2027Timestamp(DEFAULT_TIMEZONE),
+    targetTimezone: DEFAULT_TIMEZONE,
+    targetLabel: DEFAULT_TARGET_LABEL,
+    targetMode: 'real',
+    confettiCount: 0,
+    toastCount: 0,
+    participants: [],
+    wishes: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export function useRoomSync({
   roomId,
   onConfettiBurst,
   onToastCheer,
 }: UseRoomSyncOptions) {
-  const [room, setRoom] = useState<RoomState | null>(null);
+  const [room, setRoom] = useState<RoomState | null>(() => createInitialLocalRoom(roomId));
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [yourSlot, setYourSlot] = useState<ParticipantSlot>('primary');
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
@@ -297,45 +319,126 @@ export function useRoomSync({
     (title: string) => {
       const cleaned = title.trim().replace(/\s+/g, ' ').slice(0, 48);
       if (!cleaned) return;
-      send({ type: 'room:update-title', title: cleaned });
+      const sent = send({ type: 'room:update-title', title: cleaned });
+      if (!sent) {
+        setRoom((prev) =>
+          prev ? { ...prev, title: cleaned, updatedAt: Date.now() } : prev,
+        );
+      }
     },
     [send],
   );
 
   const setTarget = useCallback(
     (timezone: string, label: string, targetTimestamp: number, targetMode: TargetMode = 'real') => {
-      send({
+      const sent = send({
         type: 'room:set-target',
         timezone,
         label,
         targetTimestamp,
         targetMode,
       });
+      if (!sent) {
+        const now = Date.now();
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                targetTimezone: timezone,
+                targetLabel: label,
+                targetTimestamp,
+                targetMode,
+                previewStartedAt: targetMode === 'preview' ? now : undefined,
+                updatedAt: now,
+              }
+            : prev,
+        );
+      }
     },
     [send],
   );
 
   const startPreview = useCallback(
     (seconds = 10) => {
-      send({ type: 'room:start-preview', seconds });
+      const sent = send({ type: 'room:start-preview', seconds });
+      if (!sent) {
+        const now = Date.now();
+        const clamped = Math.min(60, Math.max(5, Math.floor(seconds || 10)));
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                targetMode: 'preview',
+                previewStartedAt: now,
+                targetTimestamp: now + clamped * 1000,
+                targetLabel: `${clamped}-Second Rehearsal`,
+                celebratedAt: undefined,
+                updatedAt: now,
+              }
+            : prev,
+        );
+      }
     },
     [send],
   );
 
   const resetToReal = useCallback(() => {
-    send({ type: 'room:reset-real' });
+    const sent = send({ type: 'room:reset-real' });
+    if (!sent) {
+      const now = Date.now();
+      setRoom((prev) => {
+        if (!prev) return prev;
+        const tz = prev.targetTimezone || DEFAULT_TIMEZONE;
+        return {
+          ...prev,
+          targetMode: 'real',
+          previewStartedAt: undefined,
+          targetTimestamp: getMidnight2027Timestamp(tz),
+          targetLabel: `${formatTimezoneCity(tz)} Midnight`,
+          celebratedAt: undefined,
+          updatedAt: now,
+        };
+      });
+    }
   }, [send]);
 
   const triggerConfetti = useCallback(
     (intensity: 'standard' | 'finale' = 'standard') => {
-      send({ type: 'confetti:trigger', intensity });
+      const sent = send({ type: 'confetti:trigger', intensity });
+      if (!sent) {
+        const now = Date.now();
+        setRoom((prev) =>
+          prev ? { ...prev, confettiCount: prev.confettiCount + 1, updatedAt: now } : prev,
+        );
+        onConfettiRef.current({
+          id: `burst-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          seed: Math.floor(Math.random() * 1_000_000),
+          triggeredById: clientIdRef.current,
+          triggeredByName: sanitizeDisplayName(getSavedName(), 'You'),
+          intensity,
+          timestamp: now,
+        });
+      }
     },
     [send],
   );
 
   const sendToast = useCallback(
     (message = 'Cheers to 2027') => {
-      send({ type: 'toast:send', message });
+      const sent = send({ type: 'toast:send', message });
+      if (!sent) {
+        const now = Date.now();
+        setRoom((prev) =>
+          prev ? { ...prev, toastCount: prev.toastCount + 1, updatedAt: now } : prev,
+        );
+        onToastRef.current({
+          id: `toast-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          triggeredById: clientIdRef.current,
+          triggeredByName: sanitizeDisplayName(getSavedName(), 'You'),
+          message,
+          timestamp: now,
+        });
+      }
     },
     [send],
   );
@@ -345,14 +448,44 @@ export function useRoomSync({
       const trimmed = text.trim();
       if (!trimmed) return false;
       const id = `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      return send({ type: 'wish:create', id, text: trimmed });
+      const sent = send({ type: 'wish:create', id, text: trimmed });
+      if (!sent) {
+        const now = Date.now();
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                wishes: [
+                  {
+                    id,
+                    authorId: clientIdRef.current,
+                    authorName: sanitizeDisplayName(getSavedName(), 'You'),
+                    authorColor: '#E6C687',
+                    text: trimmed,
+                    createdAt: now,
+                  },
+                  ...prev.wishes,
+                ],
+                updatedAt: now,
+              }
+            : prev,
+        );
+      }
+      return true;
     },
     [send],
   );
 
   const deleteWish = useCallback(
     (wishId: string) => {
-      send({ type: 'wish:delete', wishId });
+      const sent = send({ type: 'wish:delete', wishId });
+      if (!sent) {
+        setRoom((prev) =>
+          prev
+            ? { ...prev, wishes: prev.wishes.filter((w) => w.id !== wishId) }
+            : prev,
+        );
+      }
     },
     [send],
   );

@@ -26,7 +26,7 @@ export function CountdownDisplay({
   const formattedTargetDate = (() => {
     try {
       return new Intl.DateTimeFormat('en-US', {
-        timeZone: targetTimezone || 'UTC',
+        timeZone: targetTimezone || 'Asia/Manila',
         month: 'long',
         day: 'numeric',
         year: 'numeric',

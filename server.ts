@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
+  DEFAULT_TIMEZONE,
   formatTimezoneCity,
   getMidnight2027Timestamp,
   sanitizeDisplayName,
@@ -88,11 +89,11 @@ function schedulePersist(): void {
   }, 500);
 }
 
-function getOrCreateRoom(roomId: string, creatorTimezone?: string): RoomState {
+function getOrCreateRoom(roomId: string): RoomState {
   const existing = rooms.get(roomId);
   if (existing) return existing;
 
-  const tz = sanitizeTimezone(creatorTimezone);
+  const tz = DEFAULT_TIMEZONE;
   const now = Date.now();
   const room: RoomState = {
     roomId,
@@ -114,13 +115,13 @@ function getOrCreateRoom(roomId: string, creatorTimezone?: string): RoomState {
 }
 
 function sanitizeTimezone(raw: string | undefined): string {
-  if (!raw || typeof raw !== 'string') return 'UTC';
+  if (!raw || typeof raw !== 'string') return DEFAULT_TIMEZONE;
   const candidate = raw.trim().slice(0, 64);
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: candidate });
     return candidate;
   } catch {
-    return 'UTC';
+    return DEFAULT_TIMEZONE;
   }
 }
 
@@ -255,7 +256,7 @@ function handleClientMessage(meta: SocketMeta, rawText: string): void {
     }
 
     const timezone = sanitizeTimezone(msg.timezone);
-    const room = getOrCreateRoom(roomId, timezone);
+    const room = getOrCreateRoom(roomId);
     const now = Date.now();
 
     attachSocketToRoom(meta, roomId);

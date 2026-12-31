@@ -16,6 +16,11 @@ import {
 
 test('getMidnight2027Timestamp computes exact UTC and regional midnights', () => {
   assert.equal(getMidnight2027Timestamp('UTC'), Date.UTC(2027, 0, 1, 0, 0, 0));
+  // Manila, Philippines is PHT (UTC+8) -> Dec 31, 2026 16:00 UTC (Jan 1, 2027 12:00 AM PHT)
+  assert.equal(
+    getMidnight2027Timestamp('Asia/Manila'),
+    Date.UTC(2026, 11, 31, 16, 0, 0),
+  );
   // Los Angeles is PST (UTC-8) on Jan 1, 2027 -> 08:00 UTC
   assert.equal(
     getMidnight2027Timestamp('America/Los_Angeles'),

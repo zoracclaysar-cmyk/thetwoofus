@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, PartyPopper, Volume2, VolumeX, Wine } from 'lucide-react';
 import {
+  DEFAULT_TARGET_LABEL,
+  DEFAULT_TIMEZONE,
   buildShareUrl,
   computeCountdown,
   formatTwoDigits,
   generateRoomId,
+  getMidnight2027Timestamp,
   sanitizeRoomId,
 } from './shared/countdown';
 import type { ConfettiBurstEvent, ToastCheerEvent } from './shared/types';
@@ -133,13 +136,17 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [getServerNow, room?.targetMode]);
 
+  const defaultManilaTarget = useMemo(
+    () => getMidnight2027Timestamp(DEFAULT_TIMEZONE),
+    [],
+  );
+
   const countdown = useMemo(() => {
-    const fallbackTarget = Date.UTC(2027, 0, 1, 0, 0, 0);
-    return computeCountdown(room?.targetTimestamp ?? fallbackTarget, serverNow, {
+    return computeCountdown(room?.targetTimestamp ?? defaultManilaTarget, serverNow, {
       windowStartMs:
         room?.targetMode === 'preview' ? room.previewStartedAt : undefined,
     });
-  }, [room?.targetTimestamp, room?.targetMode, room?.previewStartedAt, serverNow]);
+  }, [room?.targetTimestamp, room?.targetMode, room?.previewStartedAt, serverNow, defaultManilaTarget]);
 
   // Synchronized finale ticks, ambient sparks, and midnight arrival fireworks
   useEffect(() => {
@@ -385,10 +392,10 @@ export default function App() {
               <CountdownDisplay
                 countdown={countdown}
                 roomTitle={room?.title ?? 'Together into 2027'}
-                targetLabel={room?.targetLabel ?? 'New Year 2027'}
+                targetLabel={room?.targetLabel ?? DEFAULT_TARGET_LABEL}
                 targetMode={room?.targetMode ?? 'real'}
-                targetTimestamp={room?.targetTimestamp ?? Date.UTC(2027, 0, 1, 0, 0, 0)}
-                targetTimezone={room?.targetTimezone ?? browserTimezone}
+                targetTimestamp={room?.targetTimestamp ?? defaultManilaTarget}
+                targetTimezone={room?.targetTimezone ?? DEFAULT_TIMEZONE}
                 onReturnToReal={handleReturnToReal}
               />
 
@@ -464,7 +471,7 @@ export default function App() {
                       : `${formatTwoDigits(countdown.days)}d ${formatTwoDigits(countdown.hours)}h ${formatTwoDigits(countdown.minutes)}m ${formatTwoDigits(countdown.seconds)}s`}
                   </span>
                   <span aria-hidden="true" className="text-[#f7f3eb]/25">·</span>
-                  <span>{room?.targetLabel ?? '2027 Midnight'}</span>
+                  <span>{room?.targetLabel ?? DEFAULT_TARGET_LABEL}</span>
                 </div>
                 <button
                   type="button"

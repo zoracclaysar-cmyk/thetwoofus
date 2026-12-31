@@ -1,8 +1,11 @@
 import type { TimezonePreset } from './types';
 
 export const TARGET_YEAR = 2027;
+export const DEFAULT_TIMEZONE = 'Asia/Manila';
+export const DEFAULT_TARGET_LABEL = 'Manila Midnight';
 
 export const TIMEZONE_PRESETS: TimezonePreset[] = [
+  { id: 'manila', label: 'Manila Midnight', timezone: 'Asia/Manila', shortCity: 'Manila' },
   { id: 'sydney', label: 'Sydney Midnight', timezone: 'Australia/Sydney', shortCity: 'Sydney' },
   { id: 'tokyo', label: 'Tokyo Midnight', timezone: 'Asia/Tokyo', shortCity: 'Tokyo' },
   { id: 'singapore', label: 'Singapore Midnight', timezone: 'Asia/Singapore', shortCity: 'Singapore' },
