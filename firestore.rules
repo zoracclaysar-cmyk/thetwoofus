@@ -1,0 +1,159 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 32 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.size() >= 4 && val.size() <= 16 && val.matches('^#[a-fA-F0-9]{3,8}$');
+    }
+
+    function isValidConfettiBurst(burst) {
+      return burst is map
+        && burst.keys().hasAll(['id', 'seed', 'triggeredById', 'triggeredByName', 'intensity', 'timestamp'])
+        && burst.keys().hasOnly(['id', 'seed', 'triggeredById', 'triggeredByName', 'intensity', 'timestamp'])
+        && isValidId(burst.id)
+        && burst.seed is number && burst.seed >= 0 && burst.seed <= 10000000
+        && isValidId(burst.triggeredById)
+        && isValidString(burst.triggeredByName, 1, 28)
+        && burst.intensity in ['standard', 'finale']
+        && burst.timestamp is number;
+    }
+
+    function isValidToastEvent(toast) {
+      return toast is map
+        && toast.keys().hasAll(['id', 'triggeredById', 'triggeredByName', 'message', 'timestamp'])
+        && toast.keys().hasOnly(['id', 'triggeredById', 'triggeredByName', 'message', 'timestamp'])
+        && isValidId(toast.id)
+        && isValidId(toast.triggeredById)
+        && isValidString(toast.triggeredByName, 1, 28)
+        && isValidString(toast.message, 1, 80)
+        && toast.timestamp is number;
+    }
+
+    function isValidRoomFields(data, roomId) {
+      return data.roomId == roomId
+        && isValidString(data.title, 1, 48)
+        && data.targetTimestamp is number
+        && isValidString(data.targetTimezone, 1, 64)
+        && isValidString(data.targetLabel, 1, 48)
+        && data.targetMode in ['real', 'preview']
+        && (!('previewStartedAt' in data) || data.previewStartedAt == null || data.previewStartedAt is number)
+        && data.confettiCount is number && data.confettiCount >= 0
+        && data.toastCount is number && data.toastCount >= 0
+        && (!('lastConfetti' in data) || data.lastConfetti == null || isValidConfettiBurst(data.lastConfetti))
+        && (!('lastToast' in data) || data.lastToast == null || isValidToastEvent(data.lastToast))
+        && data.createdAt is number
+        && data.updatedAt is number;
+    }
+
+    function isValidParticipant(data, clientId) {
+      return data.keys().hasAll(['clientId', 'name', 'slot', 'timezone', 'color', 'connected', 'joinedAt', 'lastSeenAt'])
+        && data.keys().hasOnly(['clientId', 'name', 'slot', 'timezone', 'color', 'connected', 'joinedAt', 'lastSeenAt'])
+        && data.clientId == clientId
+        && isValidId(data.clientId)
+        && isValidString(data.name, 1, 28)
+        && data.slot in ['primary', 'partner']
+        && isValidString(data.timezone, 1, 64)
+        && isValidHexColor(data.color)
+        && data.connected is bool
+        && data.joinedAt is number
+        && data.lastSeenAt is number;
+    }
+
+    function isValidWish(data, wishId) {
+      return data.keys().hasAll(['id', 'authorId', 'authorName', 'authorColor', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'authorId', 'authorName', 'authorColor', 'text', 'createdAt'])
+        && data.id == wishId
+        && isValidId(data.id)
+        && isValidId(data.authorId)
+        && isValidString(data.authorName, 1, 28)
+        && isValidHexColor(data.authorColor)
+        && isValidString(data.text, 1, 220)
+        && data.createdAt is number;
+    }
+
+    // Link-capability shared countdown rooms (no PII stored, enumeration blocked via allow list: false)
+    match /rooms/{roomId} {
+      allow get: if isValidRoomId(roomId);
+      allow list: if false;
+
+      allow create: if isValidRoomId(roomId)
+        && incoming().keys().hasAll(['roomId', 'title', 'targetTimestamp', 'targetTimezone', 'targetLabel', 'targetMode', 'confettiCount', 'toastCount', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['roomId', 'title', 'targetTimestamp', 'targetTimezone', 'targetLabel', 'targetMode', 'previewStartedAt', 'confettiCount', 'toastCount', 'lastConfetti', 'lastToast', 'createdAt', 'updatedAt'])
+        && isValidRoomFields(incoming(), roomId);
+
+      allow update: if isValidRoomId(roomId)
+        && isValidRoomFields(incoming(), roomId)
+        && incoming().roomId == existing().roomId
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Action: Update heading
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          // Action: Change target timezone / start rehearsal / reset to real 2027
+          || incoming().diff(existing()).affectedKeys().hasOnly(['targetTimestamp', 'targetTimezone', 'targetLabel', 'targetMode', 'previewStartedAt', 'updatedAt'])
+          // Action: Launch synchronized confetti
+          || incoming().diff(existing()).affectedKeys().hasOnly(['confettiCount', 'lastConfetti', 'updatedAt'])
+          // Action: Raise a synchronized toast
+          || incoming().diff(existing()).affectedKeys().hasOnly(['toastCount', 'lastToast', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      match /participants/{clientId} {
+        allow get: if isValidRoomId(roomId) && isValidId(clientId);
+        allow list: if isValidRoomId(roomId);
+
+        allow create: if isValidRoomId(roomId)
+          && isValidId(clientId)
+          && isValidParticipant(incoming(), clientId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        allow update: if isValidRoomId(roomId)
+          && isValidId(clientId)
+          && isValidParticipant(incoming(), clientId)
+          && incoming().clientId == existing().clientId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'timezone', 'connected', 'lastSeenAt']);
+
+        allow delete: if isValidRoomId(roomId) && isValidId(clientId);
+      }
+
+      match /wishes/{wishId} {
+        allow get: if isValidRoomId(roomId) && isValidId(wishId);
+        allow list: if isValidRoomId(roomId);
+
+        allow create: if isValidRoomId(roomId)
+          && isValidId(wishId)
+          && isValidWish(incoming(), wishId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        allow update: if false;
+
+        allow delete: if isValidRoomId(roomId) && isValidId(wishId);
+      }
+    }
+  }
+}

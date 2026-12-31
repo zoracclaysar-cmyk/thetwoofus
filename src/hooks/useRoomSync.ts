@@ -1,5 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  collection,
+  deleteDoc,
+  deleteField,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
   DEFAULT_TARGET_LABEL,
   DEFAULT_TIMEZONE,
   estimateClockOffset,
@@ -7,21 +23,29 @@ import {
   getMidnight2027Timestamp,
   pickBestClockOffset,
   sanitizeDisplayName,
+  sanitizeWishText,
 } from '../shared/countdown';
 import type {
-  ClientMessage,
   ConfettiBurstEvent,
+  Participant,
   ParticipantSlot,
   RoomState,
-  ServerMessage,
   TargetMode,
   ToastCheerEvent,
+  Wish,
 } from '../shared/types';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting';
 
 const CLIENT_ID_KEY = 'midnight2027_client_id';
 const SAVED_NAME_KEY = 'midnight2027_display_name';
+const PRESENCE_STALE_MS = 90_000;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
+const SLOT_COLORS: Record<ParticipantSlot, string> = {
+  primary: '#E6C687',
+  partner: '#D89A8A',
+};
 
 function getOrCreateClientId(): string {
   try {
@@ -47,22 +71,16 @@ function saveDisplayName(name: string): void {
   try {
     window.localStorage.setItem(SAVED_NAME_KEY, name);
   } catch {
-    // Ignore storage errors
+    // Ignore storage restrictions
   }
 }
 
 function getBrowserTimezone(): string {
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || DEFAULT_TIMEZONE;
   } catch {
-    return 'UTC';
+    return DEFAULT_TIMEZONE;
   }
-}
-
-interface UseRoomSyncOptions {
-  roomId: string;
-  onConfettiBurst: (burst: ConfettiBurstEvent) => void;
-  onToastCheer: (toast: ToastCheerEvent) => void;
 }
 
 function createInitialLocalRoom(roomId: string): RoomState {
@@ -83,6 +101,36 @@ function createInitialLocalRoom(roomId: string): RoomState {
   };
 }
 
+interface RoomDocData {
+  roomId: string;
+  title: string;
+  targetTimestamp: number;
+  targetTimezone: string;
+  targetLabel: string;
+  targetMode: TargetMode;
+  previewStartedAt?: number | null;
+  confettiCount: number;
+  toastCount: number;
+  lastConfetti?: ConfettiBurstEvent | null;
+  lastToast?: ToastCheerEvent | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface UseRoomSyncOptions {
+  roomId: string;
+  onConfettiBurst: (burst: ConfettiBurstEvent) => void;
+  onToastCheer: (toast: ToastCheerEvent) => void;
+}
+
+function reportErrorSilently(error: unknown, operation: OperationType, path: string): void {
+  try {
+    handleFirestoreError(error, operation, path);
+  } catch {
+    // Error details logged inside handleFirestoreError without crashing the UI
+  }
+}
+
 export function useRoomSync({
   roomId,
   onConfettiBurst,
@@ -97,397 +145,562 @@ export function useRoomSync({
 
   const clientIdRef = useRef<string>(getOrCreateClientId());
   const browserTimezoneRef = useRef<string>(getBrowserTimezone());
-  const wsRef = useRef<WebSocket | null>(null);
-  const samplesRef = useRef<Array<{ offsetMs: number; rttMs: number }>>([]);
   const onConfettiRef = useRef(onConfettiBurst);
   const onToastRef = useRef(onToastCheer);
   const offsetRef = useRef(0);
+  const samplesRef = useRef<Array<{ offsetMs: number; rttMs: number }>>([]);
+  const lastConfettiIdRef = useRef<string | null>(null);
+  const lastToastIdRef = useRef<string | null>(null);
+  const initialRoomSnapshotRef = useRef(true);
+  const myParticipantRef = useRef<Participant | null>(null);
 
   onConfettiRef.current = onConfettiBurst;
   onToastRef.current = onToastCheer;
 
-  const send = useCallback((msg: ClientMessage) => {
-    const socket = wsRef.current;
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(msg));
-      return true;
-    }
-    return false;
-  }, []);
+  const getServerNow = useCallback(() => Date.now() + offsetRef.current, []);
 
-  const getServerNow = useCallback(() => {
-    return Date.now() + offsetRef.current;
-  }, []);
-
+  // Measure network clock offset via /api/time first, then same-origin HTTP Date header
+  // so synchronization works identically on Cloud Run, Vercel static hosting, and localhost.
   useEffect(() => {
-    let disposed = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let pingTimer: ReturnType<typeof setInterval> | null = null;
-    let burstPingTimers: Array<ReturnType<typeof setTimeout>> = [];
-    let attempt = 0;
+    let cancelled = false;
 
-    const clearTimers = () => {
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
-      burstPingTimers.forEach(clearTimeout);
-      burstPingTimers = [];
-    };
-
-    const sendPing = (ws: WebSocket) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'time:ping', clientSendTime: Date.now() }));
-      }
-    };
-
-    const connect = () => {
-      if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
-      setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
-
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      ws.addEventListener('open', () => {
-        if (disposed) {
-          ws.close();
-          return;
-        }
-        attempt = 0;
-        setStatus('connected');
-        setErrorMessage(null);
-
-        const joinMsg: ClientMessage = {
-          type: 'room:join',
-          roomId,
-          clientId: clientIdRef.current,
-          name: getSavedName(),
-          timezone: browserTimezoneRef.current,
-        };
-        ws.send(JSON.stringify(joinMsg));
-
-        // Take 3 quick RTT samples for tight two-device clock synchronization
-        sendPing(ws);
-        burstPingTimers.push(setTimeout(() => sendPing(ws), 350));
-        burstPingTimers.push(setTimeout(() => sendPing(ws), 850));
-
-        pingTimer = setInterval(() => sendPing(ws), 20_000);
-      });
-
-      ws.addEventListener('message', (event) => {
-        if (disposed) return;
-        let msg: ServerMessage;
-        try {
-          msg = JSON.parse(String(event.data)) as ServerMessage;
-        } catch {
-          return;
-        }
-
-        switch (msg.type) {
-          case 'time:pong': {
-            const receiveTime = Date.now();
-            const sample = estimateClockOffset(
-              msg.clientSendTime,
-              msg.serverTime,
-              receiveTime,
-            );
-            samplesRef.current = [...samplesRef.current.slice(-7), sample];
-            const bestOffset = pickBestClockOffset(samplesRef.current);
-            offsetRef.current = bestOffset;
-            setClockOffsetMs(Math.round(bestOffset));
-            setRttMs(Math.round(sample.rttMs));
-            break;
-          }
-
-          case 'room:state': {
-            setRoom(msg.room);
-            setYourSlot(msg.yourSlot);
-            // Seed initial offset if no ping sample arrived yet
-            if (samplesRef.current.length === 0) {
-              const approx = msg.serverNow - Date.now();
-              offsetRef.current = approx;
-              setClockOffsetMs(Math.round(approx));
+    const syncClockOnce = async () => {
+      try {
+        const sendTime = Date.now();
+        const apiRes = await fetch('/api/time', { cache: 'no-store' });
+        if (apiRes.ok) {
+          const data = (await apiRes.json()) as { serverNow?: number };
+          const receiveTime = Date.now();
+          if (typeof data.serverNow === 'number' && Number.isFinite(data.serverNow)) {
+            const sample = estimateClockOffset(sendTime, data.serverNow, receiveTime);
+            samplesRef.current = [...samplesRef.current.slice(-5), sample];
+            const best = pickBestClockOffset(samplesRef.current);
+            if (!cancelled) {
+              offsetRef.current = best;
+              setClockOffsetMs(Math.round(best));
+              setRttMs(Math.round(sample.rttMs));
             }
-            break;
-          }
-
-          case 'participant:updated': {
-            setRoom((prev) =>
-              prev ? { ...prev, participants: msg.participants } : prev,
-            );
-            break;
-          }
-
-          case 'room:updated': {
-            setRoom((prev) => (prev ? { ...prev, ...msg.room } : prev));
-            break;
-          }
-
-          case 'confetti:burst': {
-            setRoom((prev) =>
-              prev ? { ...prev, confettiCount: msg.confettiCount } : prev,
-            );
-            onConfettiRef.current(msg.burst);
-            break;
-          }
-
-          case 'toast:cheer': {
-            setRoom((prev) =>
-              prev ? { ...prev, toastCount: msg.toastCount } : prev,
-            );
-            onToastRef.current(msg.toast);
-            break;
-          }
-
-          case 'wish:created': {
-            setRoom((prev) => {
-              if (!prev) return prev;
-              if (prev.wishes.some((w) => w.id === msg.wish.id)) return prev;
-              return { ...prev, wishes: [msg.wish, ...prev.wishes] };
-            });
-            break;
-          }
-
-          case 'wish:deleted': {
-            setRoom((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                wishes: prev.wishes.filter((w) => w.id !== msg.wishId),
-              };
-            });
-            break;
-          }
-
-          case 'error': {
-            setErrorMessage(msg.message);
-            break;
+            return;
           }
         }
-      });
+      } catch {
+        // Fallback to same-origin HEAD Date header below
+      }
 
-      ws.addEventListener('close', () => {
-        clearTimers();
-        if (disposed) return;
-        attempt += 1;
-        setStatus('reconnecting');
-        const delay = Math.min(5000, 600 * Math.pow(1.6, attempt));
-        reconnectTimer = setTimeout(connect, delay);
-      });
-
-      ws.addEventListener('error', () => {
-        ws.close();
-      });
+      try {
+        const sendTime = Date.now();
+        const headRes = await fetch(`${window.location.origin}/?sync=${sendTime}`, {
+          method: 'HEAD',
+          cache: 'no-store',
+        });
+        const receiveTime = Date.now();
+        const dateHeader = headRes.headers.get('date');
+        if (dateHeader) {
+          const serverMs = Date.parse(dateHeader);
+          if (Number.isFinite(serverMs)) {
+            // HTTP Date headers have 1-second resolution; midpoint estimate adds 500ms
+            const sample = estimateClockOffset(sendTime, serverMs + 500, receiveTime);
+            if (!cancelled) {
+              // Only apply offset if device clock is meaningfully skewed (> 1.5s)
+              const adjusted = Math.abs(sample.offsetMs) > 1500 ? sample.offsetMs : 0;
+              offsetRef.current = adjusted;
+              setClockOffsetMs(Math.round(adjusted));
+              setRttMs(Math.round(sample.rttMs));
+            }
+          }
+        }
+      } catch {
+        // Use device clock if offline
+      }
     };
 
-    connect();
-
+    void syncClockOnce();
+    const timer = window.setInterval(() => void syncClockOnce(), 60_000);
     return () => {
-      disposed = true;
-      clearTimers();
-      wsRef.current?.close();
-      wsRef.current = null;
+      cancelled = true;
+      window.clearInterval(timer);
     };
   }, [roomId]);
 
+  // Real-time Cloud Firestore room sync (works on Vercel, Cloud Run, mobile LTE/Wi-Fi, localhost)
+  useEffect(() => {
+    let disposed = false;
+    initialRoomSnapshotRef.current = true;
+    lastConfettiIdRef.current = null;
+    lastToastIdRef.current = null;
+
+    const roomPath = `rooms/${roomId}`;
+    const participantsPath = `rooms/${roomId}/participants`;
+    const wishesPath = `rooms/${roomId}/wishes`;
+
+    const roomRef = doc(db, 'rooms', roomId);
+    const participantsCol = collection(db, 'rooms', roomId, 'participants');
+    const wishesCol = collection(db, 'rooms', roomId, 'wishes');
+    const clientId = clientIdRef.current;
+    const myParticipantRefDoc = doc(db, 'rooms', roomId, 'participants', clientId);
+
+    let unsubRoom: (() => void) | null = null;
+    let unsubParticipants: (() => void) | null = null;
+    let unsubWishes: (() => void) | null = null;
+    let heartbeatTimer: number | null = null;
+
+    const attachListeners = () => {
+      if (disposed) return;
+
+      unsubRoom = onSnapshot(
+        roomRef,
+        (snap) => {
+          if (disposed) return;
+          if (!snap.exists()) return;
+          const data = snap.data() as RoomDocData;
+
+          setStatus('connected');
+          setErrorMessage(null);
+
+          setRoom((prev) => ({
+            roomId: data.roomId,
+            title: data.title,
+            targetTimestamp: data.targetTimestamp,
+            targetTimezone: data.targetTimezone,
+            targetLabel: data.targetLabel,
+            targetMode: data.targetMode,
+            previewStartedAt: data.previewStartedAt ?? undefined,
+            confettiCount: data.confettiCount ?? 0,
+            toastCount: data.toastCount ?? 0,
+            participants: prev?.participants ?? [],
+            wishes: prev?.wishes ?? [],
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+          }));
+
+          // Trigger live confetti/toast animation only for NEW bursts arriving after initial load
+          if (initialRoomSnapshotRef.current) {
+            initialRoomSnapshotRef.current = false;
+            lastConfettiIdRef.current = data.lastConfetti?.id ?? null;
+            lastToastIdRef.current = data.lastToast?.id ?? null;
+          } else {
+            if (data.lastConfetti && data.lastConfetti.id !== lastConfettiIdRef.current) {
+              lastConfettiIdRef.current = data.lastConfetti.id;
+              onConfettiRef.current(data.lastConfetti);
+            }
+            if (data.lastToast && data.lastToast.id !== lastToastIdRef.current) {
+              lastToastIdRef.current = data.lastToast.id;
+              onToastRef.current(data.lastToast);
+            }
+          }
+        },
+        (error) => {
+          reportErrorSilently(error, OperationType.GET, roomPath);
+          if (!disposed) {
+            setStatus('reconnecting');
+            setErrorMessage('Could not sync room right now. Retrying...');
+          }
+        },
+      );
+
+      unsubParticipants = onSnapshot(
+        query(participantsCol, limit(10)),
+        (snap) => {
+          if (disposed) return;
+          const now = getServerNow();
+          const list: Participant[] = snap.docs.map((d) => {
+            const p = d.data() as Participant;
+            const isRecent = now - (p.lastSeenAt ?? 0) < PRESENCE_STALE_MS;
+            return {
+              ...p,
+              connected: Boolean(p.connected && (p.clientId === clientId || isRecent)),
+            };
+          });
+          setRoom((prev) => (prev ? { ...prev, participants: list } : prev));
+        },
+        (error) => {
+          reportErrorSilently(error, OperationType.LIST, participantsPath);
+        },
+      );
+
+      unsubWishes = onSnapshot(
+        query(wishesCol, orderBy('createdAt', 'desc'), limit(80)),
+        (snap) => {
+          if (disposed) return;
+          const list: Wish[] = snap.docs.map((d) => d.data() as Wish);
+          setRoom((prev) => (prev ? { ...prev, wishes: list } : prev));
+        },
+        (error) => {
+          reportErrorSilently(error, OperationType.LIST, wishesPath);
+        },
+      );
+    };
+
+    const ensureRoomAndJoin = async () => {
+      setStatus('connecting');
+      const now = Date.now();
+
+      try {
+        const roomSnap = await getDoc(roomRef);
+        if (disposed) return;
+
+        if (!roomSnap.exists()) {
+          const initialRoom: RoomDocData = {
+            roomId,
+            title: 'Together into 2027',
+            targetTimestamp: getMidnight2027Timestamp(DEFAULT_TIMEZONE),
+            targetTimezone: DEFAULT_TIMEZONE,
+            targetLabel: DEFAULT_TARGET_LABEL,
+            targetMode: 'real',
+            confettiCount: 0,
+            toastCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await setDoc(roomRef, initialRoom);
+        }
+
+        // Check existing participants to pick primary vs partner slot cleanly
+        const participantsSnap = await getDocs(query(participantsCol, limit(10)));
+        if (disposed) return;
+
+        const existingMe = participantsSnap.docs
+          .map((d) => d.data() as Participant)
+          .find((p) => p.clientId === clientId);
+
+        let slot: ParticipantSlot = existingMe?.slot ?? 'primary';
+        if (!existingMe) {
+          const activePrimary = participantsSnap.docs
+            .map((d) => d.data() as Participant)
+            .some(
+              (p) =>
+                p.slot === 'primary' &&
+                p.connected &&
+                now - (p.lastSeenAt ?? 0) < PRESENCE_STALE_MS,
+            );
+          slot = activePrimary ? 'partner' : 'primary';
+        }
+
+        const defaultName = slot === 'primary' ? 'Host' : 'Partner';
+        const savedName = getSavedName();
+        const resolvedName = sanitizeDisplayName(
+          savedName || existingMe?.name,
+          defaultName,
+        );
+
+        const me: Participant = {
+          clientId,
+          name: resolvedName,
+          slot,
+          timezone: browserTimezoneRef.current,
+          color: existingMe?.color ?? SLOT_COLORS[slot],
+          connected: true,
+          joinedAt: existingMe?.joinedAt ?? now,
+          lastSeenAt: now,
+        };
+
+        myParticipantRef.current = me;
+        setYourSlot(slot);
+        await setDoc(myParticipantRefDoc, me);
+
+        if (disposed) return;
+        attachListeners();
+
+        // Low-frequency presence heartbeat (every 30s) keeps partner live status accurate
+        heartbeatTimer = window.setInterval(() => {
+          if (document.visibilityState === 'hidden') return;
+          const ts = Date.now();
+          updateDoc(myParticipantRefDoc, {
+            connected: true,
+            lastSeenAt: ts,
+          }).catch(() => {
+            // Silent retry next beat
+          });
+        }, HEARTBEAT_INTERVAL_MS);
+      } catch (error) {
+        reportErrorSilently(error, OperationType.WRITE, roomPath);
+        if (!disposed) {
+          setStatus('reconnecting');
+          setErrorMessage('Unable to connect to the shared room.');
+        }
+      }
+    };
+
+    void ensureRoomAndJoin();
+
+    const markAway = () => {
+      updateDoc(myParticipantRefDoc, {
+        connected: false,
+        lastSeenAt: Date.now(),
+      }).catch(() => {
+        // Ignore on unload
+      });
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        updateDoc(myParticipantRefDoc, {
+          connected: true,
+          lastSeenAt: Date.now(),
+        }).catch(() => {
+          // Ignore transient failure
+        });
+      }
+    };
+
+    window.addEventListener('pagehide', markAway);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('pagehide', markAway);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+      }
+      unsubRoom?.();
+      unsubParticipants?.();
+      unsubWishes?.();
+      markAway();
+    };
+  }, [roomId, getServerNow]);
+
   const renameSelf = useCallback(
     (rawName: string) => {
-      const cleaned = sanitizeDisplayName(rawName, '');
+      const fallback = yourSlot === 'primary' ? 'Host' : 'Partner';
+      const cleaned = sanitizeDisplayName(rawName, fallback);
       if (!cleaned) return;
       saveDisplayName(cleaned);
-      setRoom((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          participants: prev.participants.map((p) =>
-            p.clientId === clientIdRef.current ? { ...p, name: cleaned } : p,
-          ),
-        };
-      });
-      send({ type: 'participant:rename', name: cleaned });
+      if (myParticipantRef.current) {
+        myParticipantRef.current = { ...myParticipantRef.current, name: cleaned };
+      }
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              participants: prev.participants.map((p) =>
+                p.clientId === clientIdRef.current ? { ...p, name: cleaned } : p,
+              ),
+            }
+          : prev,
+      );
+      const path = `rooms/${roomId}/participants/${clientIdRef.current}`;
+      updateDoc(doc(db, 'rooms', roomId, 'participants', clientIdRef.current), {
+        name: cleaned,
+        lastSeenAt: Date.now(),
+      }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, path));
     },
-    [send],
+    [roomId, yourSlot],
   );
 
   const updateRoomTitle = useCallback(
     (title: string) => {
       const cleaned = title.trim().replace(/\s+/g, ' ').slice(0, 48);
       if (!cleaned) return;
-      const sent = send({ type: 'room:update-title', title: cleaned });
-      if (!sent) {
-        setRoom((prev) =>
-          prev ? { ...prev, title: cleaned, updatedAt: Date.now() } : prev,
-        );
-      }
+      const now = Date.now();
+      setRoom((prev) => (prev ? { ...prev, title: cleaned, updatedAt: now } : prev));
+      updateDoc(doc(db, 'rooms', roomId), {
+        title: cleaned,
+        updatedAt: now,
+      }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, `rooms/${roomId}`));
     },
-    [send],
+    [roomId],
   );
 
   const setTarget = useCallback(
-    (timezone: string, label: string, targetTimestamp: number, targetMode: TargetMode = 'real') => {
-      const sent = send({
-        type: 'room:set-target',
-        timezone,
-        label,
+    (
+      timezone: string,
+      label: string,
+      targetTimestamp: number,
+      targetMode: TargetMode = 'real',
+    ) => {
+      const now = Date.now();
+      const previewStartedAt = targetMode === 'preview' ? now : undefined;
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              targetTimezone: timezone,
+              targetLabel: label,
+              targetTimestamp,
+              targetMode,
+              previewStartedAt,
+              updatedAt: now,
+            }
+          : prev,
+      );
+      updateDoc(doc(db, 'rooms', roomId), {
+        targetTimezone: timezone,
+        targetLabel: label,
         targetTimestamp,
         targetMode,
-      });
-      if (!sent) {
-        const now = Date.now();
-        setRoom((prev) =>
-          prev
-            ? {
-                ...prev,
-                targetTimezone: timezone,
-                targetLabel: label,
-                targetTimestamp,
-                targetMode,
-                previewStartedAt: targetMode === 'preview' ? now : undefined,
-                updatedAt: now,
-              }
-            : prev,
-        );
-      }
+        previewStartedAt: targetMode === 'preview' ? now : deleteField(),
+        updatedAt: now,
+      }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, `rooms/${roomId}`));
     },
-    [send],
+    [roomId],
   );
 
   const startPreview = useCallback(
     (seconds = 10) => {
-      const sent = send({ type: 'room:start-preview', seconds });
-      if (!sent) {
-        const now = Date.now();
-        const clamped = Math.min(60, Math.max(5, Math.floor(seconds || 10)));
-        setRoom((prev) =>
-          prev
-            ? {
-                ...prev,
-                targetMode: 'preview',
-                previewStartedAt: now,
-                targetTimestamp: now + clamped * 1000,
-                targetLabel: `${clamped}-Second Rehearsal`,
-                celebratedAt: undefined,
-                updatedAt: now,
-              }
-            : prev,
-        );
-      }
+      const now = getServerNow();
+      const clamped = Math.min(60, Math.max(5, Math.floor(seconds || 10)));
+      const targetTimestamp = now + clamped * 1000;
+      const targetLabel = `${clamped}-Second Rehearsal`;
+
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              targetMode: 'preview',
+              previewStartedAt: now,
+              targetTimestamp,
+              targetLabel,
+              updatedAt: now,
+            }
+          : prev,
+      );
+      updateDoc(doc(db, 'rooms', roomId), {
+        targetMode: 'preview',
+        previewStartedAt: now,
+        targetTimestamp,
+        targetTimezone: room?.targetTimezone ?? DEFAULT_TIMEZONE,
+        targetLabel,
+        updatedAt: now,
+      }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, `rooms/${roomId}`));
     },
-    [send],
+    [roomId, getServerNow, room?.targetTimezone],
   );
 
   const resetToReal = useCallback(() => {
-    const sent = send({ type: 'room:reset-real' });
-    if (!sent) {
-      const now = Date.now();
-      setRoom((prev) => {
-        if (!prev) return prev;
-        const tz = prev.targetTimezone || DEFAULT_TIMEZONE;
-        return {
-          ...prev,
-          targetMode: 'real',
-          previewStartedAt: undefined,
-          targetTimestamp: getMidnight2027Timestamp(tz),
-          targetLabel: `${formatTimezoneCity(tz)} Midnight`,
-          celebratedAt: undefined,
-          updatedAt: now,
-        };
-      });
-    }
-  }, [send]);
+    const now = Date.now();
+    const tz = room?.targetTimezone || DEFAULT_TIMEZONE;
+    const targetTimestamp = getMidnight2027Timestamp(tz);
+    const targetLabel = `${formatTimezoneCity(tz)} Midnight`;
+
+    setRoom((prev) =>
+      prev
+        ? {
+            ...prev,
+            targetMode: 'real',
+            previewStartedAt: undefined,
+            targetTimestamp,
+            targetLabel,
+            updatedAt: now,
+          }
+        : prev,
+    );
+    updateDoc(doc(db, 'rooms', roomId), {
+      targetMode: 'real',
+      previewStartedAt: deleteField(),
+      targetTimestamp,
+      targetTimezone: tz,
+      targetLabel,
+      updatedAt: now,
+    }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, `rooms/${roomId}`));
+  }, [roomId, room?.targetTimezone]);
 
   const triggerConfetti = useCallback(
     (intensity: 'standard' | 'finale' = 'standard') => {
-      const sent = send({ type: 'confetti:trigger', intensity });
-      if (!sent) {
-        const now = Date.now();
-        setRoom((prev) =>
-          prev ? { ...prev, confettiCount: prev.confettiCount + 1, updatedAt: now } : prev,
-        );
-        onConfettiRef.current({
-          id: `burst-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          seed: Math.floor(Math.random() * 1_000_000),
-          triggeredById: clientIdRef.current,
-          triggeredByName: sanitizeDisplayName(getSavedName(), 'You'),
-          intensity,
-          timestamp: now,
-        });
-      }
+      const now = Date.now();
+      const actorName =
+        myParticipantRef.current?.name ||
+        sanitizeDisplayName(getSavedName(), yourSlot === 'primary' ? 'Host' : 'Partner');
+      const burst: ConfettiBurstEvent = {
+        id: `burst-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        seed: Math.floor(Math.random() * 1_000_000),
+        triggeredById: clientIdRef.current,
+        triggeredByName: actorName,
+        intensity,
+        timestamp: now,
+      };
+      // Fire immediately locally and mark seen so our own snapshot doesn't double-fire
+      lastConfettiIdRef.current = burst.id;
+      onConfettiRef.current(burst);
+      setRoom((prev) =>
+        prev ? { ...prev, confettiCount: prev.confettiCount + 1, updatedAt: now } : prev,
+      );
+      updateDoc(doc(db, 'rooms', roomId), {
+        confettiCount: increment(1),
+        lastConfetti: burst,
+        updatedAt: now,
+      }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, `rooms/${roomId}`));
     },
-    [send],
+    [roomId, yourSlot],
   );
 
   const sendToast = useCallback(
     (message = 'Cheers to 2027') => {
-      const sent = send({ type: 'toast:send', message });
-      if (!sent) {
-        const now = Date.now();
-        setRoom((prev) =>
-          prev ? { ...prev, toastCount: prev.toastCount + 1, updatedAt: now } : prev,
-        );
-        onToastRef.current({
-          id: `toast-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          triggeredById: clientIdRef.current,
-          triggeredByName: sanitizeDisplayName(getSavedName(), 'You'),
-          message,
-          timestamp: now,
-        });
-      }
+      const now = Date.now();
+      const actorName =
+        myParticipantRef.current?.name ||
+        sanitizeDisplayName(getSavedName(), yourSlot === 'primary' ? 'Host' : 'Partner');
+      const toast: ToastCheerEvent = {
+        id: `toast-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        triggeredById: clientIdRef.current,
+        triggeredByName: actorName,
+        message: message.trim().slice(0, 80) || 'Cheers to 2027',
+        timestamp: now,
+      };
+      lastToastIdRef.current = toast.id;
+      onToastRef.current(toast);
+      setRoom((prev) =>
+        prev ? { ...prev, toastCount: prev.toastCount + 1, updatedAt: now } : prev,
+      );
+      updateDoc(doc(db, 'rooms', roomId), {
+        toastCount: increment(1),
+        lastToast: toast,
+        updatedAt: now,
+      }).catch((err) => reportErrorSilently(err, OperationType.UPDATE, `rooms/${roomId}`));
     },
-    [send],
+    [roomId, yourSlot],
   );
 
   const createWish = useCallback(
     (text: string) => {
-      const trimmed = text.trim();
-      if (!trimmed) return false;
-      const id = `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const sent = send({ type: 'wish:create', id, text: trimmed });
-      if (!sent) {
-        const now = Date.now();
-        setRoom((prev) =>
-          prev
-            ? {
-                ...prev,
-                wishes: [
-                  {
-                    id,
-                    authorId: clientIdRef.current,
-                    authorName: sanitizeDisplayName(getSavedName(), 'You'),
-                    authorColor: '#E6C687',
-                    text: trimmed,
-                    createdAt: now,
-                  },
-                  ...prev.wishes,
-                ],
-                updatedAt: now,
-              }
-            : prev,
-        );
-      }
+      const cleaned = sanitizeWishText(text);
+      if (!cleaned) return false;
+      const now = Date.now();
+      const id = `w-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const actorName =
+        myParticipantRef.current?.name ||
+        sanitizeDisplayName(getSavedName(), yourSlot === 'primary' ? 'Host' : 'Partner');
+      const authorColor = myParticipantRef.current?.color ?? SLOT_COLORS[yourSlot];
+      const wish: Wish = {
+        id,
+        authorId: clientIdRef.current,
+        authorName: actorName,
+        authorColor,
+        text: cleaned,
+        createdAt: now,
+      };
+
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              wishes: prev.wishes.some((w) => w.id === id)
+                ? prev.wishes
+                : [wish, ...prev.wishes],
+            }
+          : prev,
+      );
+
+      const path = `rooms/${roomId}/wishes/${id}`;
+      setDoc(doc(db, 'rooms', roomId, 'wishes', id), wish).catch((err) =>
+        reportErrorSilently(err, OperationType.CREATE, path),
+      );
       return true;
     },
-    [send],
+    [roomId, yourSlot],
   );
 
   const deleteWish = useCallback(
     (wishId: string) => {
-      const sent = send({ type: 'wish:delete', wishId });
-      if (!sent) {
-        setRoom((prev) =>
-          prev
-            ? { ...prev, wishes: prev.wishes.filter((w) => w.id !== wishId) }
-            : prev,
-        );
-      }
+      setRoom((prev) =>
+        prev ? { ...prev, wishes: prev.wishes.filter((w) => w.id !== wishId) } : prev,
+      );
+      const path = `rooms/${roomId}/wishes/${wishId}`;
+      deleteDoc(doc(db, 'rooms', roomId, 'wishes', wishId)).catch((err) =>
+        reportErrorSilently(err, OperationType.DELETE, path),
+      );
     },
-    [send],
+    [roomId],
   );
 
   return {

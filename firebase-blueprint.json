@@ -1,0 +1,195 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "Shared New Year 2027 countdown room synchronized via Firestore.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Shareable room code derived from URL ?room= parameter."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Shared display heading shown above the countdown."
+        },
+        "targetTimestamp": {
+          "type": "number",
+          "description": "UTC epoch milliseconds of the synchronized countdown target."
+        },
+        "targetTimezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "IANA timezone identifier (defaults to Asia/Manila)."
+        },
+        "targetLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Human-readable label for the selected midnight target."
+        },
+        "targetMode": {
+          "type": "string",
+          "enum": ["real", "preview"],
+          "description": "Whether the room is counting down to real 2027 midnight or a short rehearsal."
+        },
+        "previewStartedAt": {
+          "type": "number",
+          "description": "Optional epoch milliseconds when the current rehearsal started."
+        },
+        "confettiCount": {
+          "type": "number",
+          "description": "Total synchronized confetti bursts launched in this room."
+        },
+        "toastCount": {
+          "type": "number",
+          "description": "Total synchronized toast cheers raised in this room."
+        },
+        "lastConfetti": {
+          "type": "object",
+          "description": "Most recent confetti burst event payload for synchronized animation."
+        },
+        "lastToast": {
+          "type": "object",
+          "description": "Most recent toast cheer event payload."
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when the room was first created."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds of the latest room mutation."
+        }
+      },
+      "required": [
+        "roomId",
+        "title",
+        "targetTimestamp",
+        "targetTimezone",
+        "targetLabel",
+        "targetMode",
+        "confettiCount",
+        "toastCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Participant": {
+      "title": "Participant",
+      "description": "Live presence record for a viewer inside a shared countdown room.",
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 28
+        },
+        "slot": {
+          "type": "string",
+          "enum": ["primary", "partner"]
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "color": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "connected": {
+          "type": "boolean"
+        },
+        "joinedAt": {
+          "type": "number"
+        },
+        "lastSeenAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "clientId",
+        "name",
+        "slot",
+        "timezone",
+        "color",
+        "connected",
+        "joinedAt",
+        "lastSeenAt"
+      ]
+    },
+    "Wish": {
+      "title": "Wish",
+      "description": "Shared 2027 wish or note posted inside a countdown room.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 28
+        },
+        "authorColor": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 220
+        },
+        "createdAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "authorId",
+        "authorName",
+        "authorColor",
+        "text",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Synchronized countdown room metadata and live celebration broadcast state."
+    },
+    "/rooms/{roomId}/participants/{clientId}": {
+      "schema": { "$ref": "#/entities/Participant" },
+      "description": "Real-time participant presence and display names for a room."
+    },
+    "/rooms/{roomId}/wishes/{wishId}": {
+      "schema": { "$ref": "#/entities/Wish" },
+      "description": "Shared 2027 wishes journal notes for a room."
+    }
+  }
+}
