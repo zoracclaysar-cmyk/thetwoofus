@@ -1,0 +1,6 @@
+{
+  "name": "Midnight 2027",
+  "description": "A synchronized New Year's Eve 2027 live countdown with celebratory confetti and a shared viewing room for two.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
